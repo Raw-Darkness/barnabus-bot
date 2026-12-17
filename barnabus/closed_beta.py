@@ -17,6 +17,9 @@ FIELDS = {"schema", "op", "branch", "build_id", "id", "text"}
 BUILD_ID = re.compile(r"[1-9][0-9]{0,17}")
 SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
 MESSAGE_LIMIT = 2000  # Discord counts message length in UTF-16 code units
+# The one channel the owner authorised (Who_Decides, 2026-12-17). Config must name
+# exactly this ID; any other channel is refused even if configured.
+AUTHORIZED_CHANNEL_ID = 1239859616561500221
 MENTION = re.compile(r"@(?:everyone|here)|<@&[0-9]+>", re.IGNORECASE)
 
 
@@ -39,7 +42,17 @@ def settings():
     channels = core.config.get("ClosedBetaChannelIDs")
     if not isinstance(channels, list) or len(channels) != 1:
         raise ValueError("Configure exactly one closed beta channel")
-    return _snowflake(core.config.get("ClosedBetaGuildID")), _snowflake(channels[0])
+    channel_id = _snowflake(channels[0])
+    if channel_id != AUTHORIZED_CHANNEL_ID:
+        raise ValueError("Only the authorised closed beta channel is allowed")
+    return _snowflake(core.config.get("ClosedBetaGuildID")), channel_id
+
+
+def _release(rid):
+    try:
+        db.release_announcement(rid)
+    except Exception:
+        logging.warning("Closed beta announcement %s: claim could not be released", rid)
 
 
 def utf16_units(text):
@@ -131,6 +144,19 @@ async def announce(request):
     try:
         message = await channel.send(text, allowed_mentions=discord.AllowedMentions.none(),
                                      suppress_embeds=True, nonce=rid)
+    except (discord.Forbidden, discord.NotFound) as e:
+        # Discord refused the request outright: nothing was posted. Drop the
+        # claim so an identical retry works once permissions are fixed.
+        _release(rid)
+        logging.warning("Closed beta announcement %s refused by Discord (%s)", rid, e.status)
+        return {"status": "rejected", "id": rid, "reason": "Discord refused the post (missing access or channel); nothing was posted"}
+    except discord.HTTPException as e:
+        if 400 <= (e.status or 0) < 500 and e.status != 429:
+            _release(rid)
+            logging.warning("Closed beta announcement %s refused by Discord (%s)", rid, e.status)
+            return {"status": "rejected", "id": rid, "reason": "Discord refused the post; nothing was posted"}
+        logging.warning("Closed beta announcement %s has uncertain status", rid)
+        return {"status": "uncertain", "id": rid, "reason": "Discord failure; inspect the channel before resubmitting"}
     except Exception:
         logging.warning("Closed beta announcement %s has uncertain status", rid)
         return {"status": "uncertain", "id": rid, "reason": "Discord failure; inspect the channel before resubmitting"}

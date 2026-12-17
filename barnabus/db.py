@@ -188,6 +188,13 @@ def claim_announcement(request_id: str, digest: str) -> bool:
     return True
 
 
+def release_announcement(request_id: str) -> None:
+    """Remove an unsent claim after Discord refused the post outright."""
+    db = get_db()
+    db.execute("DELETE FROM closed_beta_announcements WHERE request_id = ? AND status = 'uncertain'", (request_id,))
+    db.commit()
+
+
 def finish_announcement(request_id: str, message_id: str) -> None:
     """Record the posted message. Raises unless exactly this claim was updated."""
     db = get_db()

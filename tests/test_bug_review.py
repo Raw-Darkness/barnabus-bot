@@ -497,6 +497,7 @@ def beta(monkeypatch, tmp_path):
     bot = NS(intents=NS(message_content=False), user=NS(id=500), fetch_channel=AsyncMock(side_effect=fetch))
     monkeypatch.setattr(core, 'bot', bot)
     monkeypatch.setattr(closed_beta.discord, 'TextChannel', TextChannel)
+    monkeypatch.setattr(closed_beta, 'AUTHORIZED_CHANNEL_ID', 300)
     monkeypatch.setattr(bridge.discord, 'ForumChannel', Forum)
     yield channel, bot, tmp_path
     if db._db is not None:
@@ -799,3 +800,29 @@ def test_ssh_helper_forwards_unicode_announcement(beta):
             await server.wait_closed()
     assert asyncio.run(run())['status']=='posted'
     assert beta[0].send.call_args.args==(text,)
+
+
+def test_announce_refuses_any_channel_but_the_authorised_one(beta, monkeypatch):
+    monkeypatch.setattr(closed_beta, 'AUTHORIZED_CHANNEL_ID', 1239859616561500221)
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'rejected'
+    beta[1].fetch_channel.assert_not_awaited()
+
+
+def test_authorised_channel_is_the_owners():
+    assert closed_beta.AUTHORIZED_CHANNEL_ID == 1239859616561500221
+
+
+@pytest.mark.parametrize('status,expected', [(403, 'rejected'), (404, 'rejected'), (400, 'rejected'),
+                                             (429, 'uncertain'), (500, 'uncertain')])
+def test_announce_discord_refusal_releases_claim(beta, status, expected):
+    channel = beta[0]
+    resp = NS(status=status, reason='x')
+    exc = {403: closed_beta.discord.Forbidden, 404: closed_beta.discord.NotFound}.get(status, closed_beta.discord.HTTPException)(resp, 'x')
+    channel.send.side_effect = exc
+    assert asyncio.run(bridge.handle_request(note()))['status'] == expected
+    if expected == 'rejected':
+        assert db.get_announcement('wi-cb-12345') is None
+        channel.send.side_effect = None
+        assert asyncio.run(bridge.handle_request(note()))['status'] == 'posted'
+    else:
+        assert db.get_announcement('wi-cb-12345')['status'] == 'uncertain'
