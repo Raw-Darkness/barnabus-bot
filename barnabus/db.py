@@ -1,4 +1,4 @@
-"""SQLite: per-user moderation records, XP, posted highlights.
+"""SQLite: per-user moderation records, XP, posted highlights, closed beta notes.
 
 Message excerpts in records are encrypted at rest (Fernet, key in record.key
 next to the database) and blanked after RecordExcerptDays (default 30). The
@@ -76,6 +76,16 @@ def get_db() -> sqlite3.Connection:
                 last_award REAL NOT NULL DEFAULT 0
             )"""
         )
+        # Closed beta notes: request ID, digest and outcome only, never the text.
+        _db.execute(
+            """CREATE TABLE IF NOT EXISTS closed_beta_announcements (
+                request_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message_id TEXT NOT NULL DEFAULT '',
+                ts REAL NOT NULL
+            )"""
+        )
         _db.commit()
         _migrate_plaintext(_db)
     return _db
@@ -149,3 +159,44 @@ def expire_excerpts() -> int:
     if n:
         logging.info("Expired %d record excerpt(s) older than %d days", n, days)
     return n
+
+
+def get_announcement(request_id: str) -> dict | None:
+    """Saved claim for a closed beta note. Storage errors propagate: callers fail closed."""
+    row = get_db().execute(
+        "SELECT digest, status, message_id FROM closed_beta_announcements WHERE request_id = ?",
+        (request_id,),
+    ).fetchone()
+    return dict(zip(("digest", "status", "message_id"), row)) if row else None
+
+
+def claim_announcement(request_id: str, digest: str) -> bool:
+    """Commit an 'uncertain' claim before sending. Only the inserter may send."""
+    db = get_db()
+    try:
+        db.execute(
+            "INSERT INTO closed_beta_announcements (request_id, digest, status, ts) VALUES (?, ?, 'uncertain', ?)",
+            (request_id, digest, time.time()),
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        db.rollback()
+        return False
+    except Exception:
+        db.rollback()
+        raise
+    return True
+
+
+def finish_announcement(request_id: str, message_id: str) -> None:
+    """Record the posted message. Raises unless exactly this claim was updated."""
+    db = get_db()
+    n = db.execute(
+        "UPDATE closed_beta_announcements SET status = 'posted', message_id = ?, ts = ? "
+        "WHERE request_id = ? AND status = 'uncertain'",
+        (message_id, time.time(), request_id),
+    ).rowcount
+    if n != 1:
+        db.rollback()
+        raise RuntimeError("Announcement claim missing")
+    db.commit()
