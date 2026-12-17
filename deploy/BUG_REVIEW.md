@@ -187,6 +187,69 @@ inspect Discord; do not blindly submit a new ID. Nothing is automatically retrie
 The Unix socket serializes writes; busy connections fail without retaining text.
 A restart needs a new export before a previously unprocessed request can publish.
 
+## Closed beta announcements
+
+The same socket can post the closed beta tester note after a successful Steam
+closed beta upload. It works with the review export, posting and Message Content
+intent all disabled: the socket opens when either `BugReviewEnabled` or
+`ClosedBetaAnnounceEnabled` is literally true, and export failures do not close it.
+Setting both to false closes it on the next loop (about 30 seconds after the config
+hot-reloads). The socket is rebound when BugReviewDirectory or BugReviewSharedAccess
+changes.
+
+The workstation sends one JSON line through the unchanged `bug_review_send.py`:
+
+```json
+{"schema":1,"op":"announce","branch":"closedbeta","build_id":"12345","id":"wi-cb-12345","text":"Fixed a save loading issue."}
+```
+
+The request names no destination. The bot requires exactly these fields, a
+positive canonical decimal BuildID of at most 18 digits and `id` equal to
+`wi-cb-<BuildID>`. Text must be non-blank, at most 2000 UTF-16 units and free of
+@everyone, @here and role mentions. Requests with an unknown `op` are rejected;
+requests without `op` keep the review behaviour above.
+
+Enable it in the private Barnabus.json; the example config keeps it off:
+
+```json
+{
+  "ClosedBetaAnnounceEnabled": true,
+  "ClosedBetaGuildID": 0,
+  "ClosedBetaChannelIDs": [],
+  "BugReviewSharedAccess": true,
+  "BugReviewEnabled": false,
+  "BugReviewPostingEnabled": false,
+  "EnableMessageContentIntent": false
+}
+```
+
+Set ClosedBetaGuildID to the verified guild and ClosedBetaChannelIDs to a list with
+exactly the one channel the owner authorized for closed beta notes; anything else
+is refused. Create the dedicated group and the 2750 directories as in the server
+setup above. Give Barnabus View Channel and Send Messages in that channel
+only. Restart `barnabusbot` so the socket opens with the group, then check that
+`bridge.sock` is 0660 and reachable by `bugreview`. Set ClosedBetaAnnounceEnabled to
+false to stop.
+
+Before every send the bot fetches the configured channel and verifies its ID, guild
+and text channel type, then rechecks the settings. It posts one plain text message
+with mentions and embeds suppressed and the request ID as nonce; no edits,
+crossposts or truncation. A content-free claim (request ID, SHA-256 digest of the
+text, status, time) is committed to the bot's SQLite database before sending, and
+`posted` with the message ID is committed before replying:
+
+```json
+{"status":"posted","id":"wi-cb-12345","message_id":"98765"}
+```
+
+A repeated identical request returns the saved receipt without posting again;
+changed text for the same BuildID is rejected. Storage errors reject without
+posting. An `uncertain` receipt means a send may or may not have happened: inspect
+the channel before doing anything else. After a crash or a database restore,
+reconcile the channel against the table `closed_beta_announcements` before
+resending. Discord's nonce check covers only recent retries. Anyone with socket
+access can announce a build, so keep the group to trusted accounts.
+
 ## Operations, deletion and backups
 
 Enable BugReviewEnabled only after keys and cleanup jobs are ready. Inspect a
