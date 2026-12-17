@@ -244,7 +244,9 @@ text, status, time) is committed to the bot's SQLite database before sending, an
 
 A repeated identical request returns the saved receipt without posting again;
 changed text for the same BuildID is rejected. Storage errors reject without
-posting. An `uncertain` receipt means a send may or may not have happened: inspect
+posting. If Discord refuses the post outright (403, 404 or another 4xx except 429),
+the claim is released and the reply is `rejected`: fix the channel permission and send
+the identical request again. An `uncertain` receipt means a send may or may not have happened: inspect
 the channel before doing anything else. After a crash or a database restore,
 reconcile the channel against the table `closed_beta_announcements` before
 resending. Discord's nonce check covers only recent retries. Anyone with socket
