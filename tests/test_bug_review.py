@@ -465,3 +465,337 @@ def test_created_at_boundary_and_future_timestamps(env, monkeypatch):
     env[1].messages[2].created_at=actual-timedelta(days=30)+timedelta(seconds=1)
     report=asyncio.run(bridge.export_thread(env[1],'internal'))
     assert [m['id'] for m in report['messages']]==['100']
+
+
+# ---- Closed beta announcements (op "announce") ----
+
+import sqlite3
+from unittest.mock import MagicMock
+
+from barnabus import closed_beta, db
+
+
+class TextChannel:
+    def __init__(self, cid, guild):
+        self.id, self.guild = cid, guild
+        self.send = AsyncMock(return_value=NS(id=98765))
+
+
+@pytest.fixture
+def beta(monkeypatch, tmp_path):
+    for k, v in dict(ClosedBetaAnnounceEnabled=True, ClosedBetaGuildID=1, ClosedBetaChannelIDs=['300'],
+                     BugReviewEnabled=False, BugReviewPostingEnabled=False, BugReviewGuildID=0,
+                     BugReviewInternalForumIDs=[], BugReviewPublicForumIDs=[], BugReviewPublicKeyPath='',
+                     BugReviewDirectory=str(tmp_path/'spool'), EnableMessageContentIntent=False).items():
+        monkeypatch.setitem(core.config, k, v)
+    monkeypatch.setitem(core.config, 'DatabasePath', str(tmp_path/'bot.db'))
+    monkeypatch.setattr(db, '_db', None)
+    guild = NS(id=1, default_role=NS(id=1))
+    channel, forum = TextChannel(300, guild), Forum(guild)
+    async def fetch(cid):
+        return {300: channel, 10: forum}[cid]
+    bot = NS(intents=NS(message_content=False), user=NS(id=500), fetch_channel=AsyncMock(side_effect=fetch))
+    monkeypatch.setattr(core, 'bot', bot)
+    monkeypatch.setattr(closed_beta.discord, 'TextChannel', TextChannel)
+    monkeypatch.setattr(bridge.discord, 'ForumChannel', Forum)
+    yield channel, bot, tmp_path
+    if db._db is not None:
+        db._db.close()
+
+
+def note(build='12345', text='Fixed a save loading issue.', **change):
+    req = dict(schema=1, op='announce', branch='closedbeta', build_id=build, id='wi-cb-' + build, text=text)
+    req.update(change)
+    return req
+
+
+def restart_db():
+    db._db.close()
+    db._db = None
+
+
+def test_announce_posts_once_with_review_export_disabled(beta):
+    channel, bot, _ = beta
+    receipt = asyncio.run(bridge.handle_request(note()))
+    assert receipt == {'status': 'posted', 'id': 'wi-cb-12345', 'message_id': '98765'}
+    channel.send.assert_awaited_once()
+    args, kwargs = channel.send.call_args
+    assert args == ('Fixed a save loading issue.',)
+    mentions = kwargs['allowed_mentions']
+    assert not mentions.everyone and not mentions.users and not mentions.roles and not mentions.replied_user
+    assert kwargs['suppress_embeds'] is True and kwargs['nonce'] == 'wi-cb-12345'
+    assert set(kwargs) == {'allowed_mentions', 'suppress_embeds', 'nonce'}
+    bot.fetch_channel.assert_awaited_once_with(300)
+
+
+def test_announce_replay_returns_saved_receipt_and_rejects_changed_text(beta):
+    first = asyncio.run(bridge.handle_request(note()))
+    assert asyncio.run(bridge.handle_request(note())) == first
+    changed = asyncio.run(bridge.handle_request(note(text='Different text.')))
+    assert changed['status'] == 'rejected' and 'different text' in changed['reason']
+    restart_db()
+    assert asyncio.run(bridge.handle_request(note())) == first
+    beta[0].send.assert_awaited_once()
+
+
+def test_announce_interrupted_after_claim_stays_uncertain_across_restart(beta):
+    assert db.claim_announcement('wi-cb-12345', closed_beta.hashlib.sha256(b'Fixed a save loading issue.').hexdigest())
+    restart_db()  # the process died between the claim and the send
+    receipt = asyncio.run(bridge.handle_request(note()))
+    assert receipt['status'] == 'uncertain' and receipt['id'] == 'wi-cb-12345'
+    beta[0].send.assert_not_awaited()
+
+
+def test_announce_send_failure_is_uncertain_and_never_resent(beta):
+    beta[0].send.side_effect = TimeoutError()
+    receipt = asyncio.run(bridge.handle_request(note()))
+    assert receipt['status'] == 'uncertain'
+    assert db.get_announcement('wi-cb-12345')['status'] == 'uncertain'
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'uncertain'
+    beta[0].send.assert_awaited_once()
+
+
+def test_announce_concurrent_replay_sends_once(beta, monkeypatch):
+    channel, bot, _ = beta
+    async def slow_fetch(cid):
+        await asyncio.sleep(0)  # both requests pass the first lookup before either claims
+        return channel
+    bot.fetch_channel.side_effect = slow_fetch
+    claims = []
+    original = db.claim_announcement
+    monkeypatch.setattr(db, 'claim_announcement', lambda *a: claims.append(original(*a)) or claims[-1])
+    async def run():
+        return await asyncio.gather(closed_beta.announce(note()), closed_beta.announce(note()))
+    receipts = asyncio.run(run())
+    assert claims == [True, False]
+    channel.send.assert_awaited_once()
+    assert [r['status'] for r in receipts] == ['posted', 'posted']
+
+
+def test_announce_storage_failure_fails_closed(beta, monkeypatch):
+    def broken():
+        raise sqlite3.OperationalError('disk I/O error')
+    monkeypatch.setattr(db, 'get_db', broken)
+    receipt = asyncio.run(bridge.handle_request(note()))
+    assert receipt['status'] == 'rejected'
+    beta[0].send.assert_not_awaited()
+
+
+def test_announce_unrecorded_post_is_uncertain(beta, monkeypatch):
+    def broken(*a):
+        raise sqlite3.OperationalError('disk full')
+    monkeypatch.setattr(db, 'finish_announcement', broken)
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'uncertain'
+    # The claim remains uncertain; a replay must not post again.
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'uncertain'
+    beta[0].send.assert_awaited_once()
+
+
+@pytest.mark.parametrize('change', [
+    dict(channel_id='301'), dict(guild_id='2'), dict(schema=True), dict(schema='1'), dict(schema=2),
+    dict(op='Announce'), dict(branch='openbeta'), dict(branch='default'), dict(branch='ClosedBeta'),
+    dict(build_id='0', id='wi-cb-0'), dict(build_id='012', id='wi-cb-012'), dict(build_id='1'*19, id='wi-cb-'+'1'*19),
+    dict(build_id=' 12', id='wi-cb- 12'), dict(build_id='12\n', id='wi-cb-12\n'), dict(build_id='١٢', id='wi-cb-١٢'),
+    dict(build_id=12345), dict(id='wi-cb-12346'), dict(id='12345'), dict(text=''), dict(text=' \n\t'),
+    dict(text=None), dict(text='Ping @everyone'), dict(text='hi @HERE'), dict(text='testers <@&123>'),
+    dict(text='a'*2001), dict(text='\U0001F600'*1001), dict(text='bad \ud800 surrogate')])
+def test_invalid_announcements_rejected_before_discord(beta, change):
+    receipt = asyncio.run(bridge.handle_request(note(**change)))
+    assert receipt['status'] == 'rejected'
+    beta[1].fetch_channel.assert_not_awaited()
+    assert db.get_announcement('wi-cb-12345') is None
+
+
+def test_missing_announcement_field_rejected(beta):
+    req = note()
+    del req['text']
+    assert asyncio.run(bridge.handle_request(req))['status'] == 'rejected'
+    beta[1].fetch_channel.assert_not_awaited()
+
+
+@pytest.mark.parametrize('text', ['a'*2000, '\U0001F600'*1000, 'åäö 日本語 🐉 <@42> fine'])
+def test_announcement_unicode_limit_counts_utf16_units(beta, text):
+    assert asyncio.run(bridge.handle_request(note(text=text)))['status'] == 'posted'
+    assert beta[0].send.call_args.args == (text,)
+
+
+def test_maximum_build_id_accepted(beta):
+    assert asyncio.run(bridge.handle_request(note(build='9'*18)))['id'] == 'wi-cb-' + '9'*18
+
+
+@pytest.mark.parametrize('key,value', [
+    ('ClosedBetaAnnounceEnabled', False), ('ClosedBetaAnnounceEnabled', 'true'), ('ClosedBetaAnnounceEnabled', 1),
+    ('ClosedBetaGuildID', 0), ('ClosedBetaGuildID', -1), ('ClosedBetaGuildID', True), ('ClosedBetaGuildID', 'x'),
+    ('ClosedBetaChannelIDs', []), ('ClosedBetaChannelIDs', ['300', '301']), ('ClosedBetaChannelIDs', '300'),
+    ('ClosedBetaChannelIDs', [True]), ('ClosedBetaChannelIDs', ['0300']), ('ClosedBetaChannelIDs', [None])])
+def test_announce_settings_fail_closed(beta, monkeypatch, key, value):
+    monkeypatch.setitem(core.config, key, value)
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'rejected'
+    beta[1].fetch_channel.assert_not_awaited()
+
+
+@pytest.mark.parametrize('target', ['forum', 'other_guild', 'other_id'])
+def test_announce_invalid_target_rejected_without_claim(beta, monkeypatch, target):
+    channel, bot, _ = beta
+    if target == 'forum':
+        monkeypatch.setitem(core.config, 'ClosedBetaChannelIDs', [10])
+    elif target == 'other_guild':
+        channel.guild = NS(id=2)
+    else:
+        channel.id = 301
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'rejected'
+    channel.send.assert_not_awaited()
+    assert db.get_announcement('wi-cb-12345') is None
+
+
+def test_announce_rechecks_settings_after_channel_lookup(beta, monkeypatch):
+    channel, bot, _ = beta
+    async def fetch(cid):
+        core.config['ClosedBetaAnnounceEnabled'] = False  # disabled during the lookup
+        return channel
+    bot.fetch_channel.side_effect = fetch
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'rejected'
+    channel.send.assert_not_awaited()
+    assert db.get_announcement('wi-cb-12345') is None
+
+
+def test_unknown_operation_and_legacy_review_gates(beta):
+    assert asyncio.run(bridge.handle_request(note(op='review'))) == {'status': 'rejected', 'reason': 'Unknown operation'}
+    assert asyncio.run(bridge.handle_request({'op': None})) == {'status': 'rejected', 'reason': 'Unknown operation'}
+    # Without "op" the request is a review submission and keeps its gates, even
+    # when announcements are on: posting stays disabled.
+    legacy = {k: v for k, v in note().items() if k != 'op'}
+    assert asyncio.run(bridge.handle_request(legacy)) == {'status': 'rejected', 'reason': 'Posting disabled'}
+    beta[1].fetch_channel.assert_not_awaited()
+
+
+def test_announcement_text_never_stored_or_logged(beta, caplog):
+    caplog.set_level('DEBUG')
+    secret = 'Tester note with a distinctive phrase'
+    beta[0].send.side_effect = [TimeoutError()]
+    asyncio.run(bridge.handle_request(note(build='777', text=secret)))
+    asyncio.run(bridge.handle_request(note(build='778', text=secret)))
+    restart_db()
+    assert all(secret.encode() not in p.read_bytes() for p in beta[2].rglob('*') if p.is_file())
+    assert all(secret not in r.getMessage() for r in caplog.records)
+
+
+def test_closed_beta_defaults_disabled():
+    from pathlib import Path
+    example = json.loads((Path(__file__).parents[1]/'Config.example.json').read_text(encoding='utf-8'))
+    assert example['ClosedBetaAnnounceEnabled'] is False
+    assert example['ClosedBetaGuildID'] == 0
+    assert example['ClosedBetaChannelIDs'] == []
+
+
+class FakeServer:
+    def __init__(self):
+        self.close = MagicMock()
+        self.wait_closed = AsyncMock()
+
+
+def run_loop(monkeypatch, steps, export=None):
+    """Run bridge.loop for len(steps) iterations; steps[i](config) runs after iteration i."""
+    servers = []
+    async def start():
+        servers.append(FakeServer())
+        return servers[-1]
+    monkeypatch.setattr(bridge, 'sockets_supported', lambda: True)
+    monkeypatch.setattr(bridge, 'start_listener', start)
+    if export is not None:
+        monkeypatch.setattr(bridge, 'export_once', export)
+    count = 0
+    core.bot.wait_until_ready = AsyncMock()
+    core.bot.is_closed = lambda: count >= len(steps)
+    async def sleep(_):
+        nonlocal count
+        steps[count](core.config)
+        count += 1
+    monkeypatch.setattr(bridge.asyncio, 'sleep', sleep)
+    asyncio.run(bridge.loop())
+    return servers
+
+
+def keep(config):
+    pass
+
+
+def test_loop_listens_for_announcements_without_export_intent_or_keys(beta, monkeypatch):
+    export = AsyncMock()
+    servers = run_loop(monkeypatch, [keep, keep, keep], export)
+    assert len(servers) == 1
+    export.assert_not_awaited()
+    servers[0].close.assert_called_once()  # closed only on shutdown
+
+
+def test_loop_stays_closed_when_both_flags_off(beta, monkeypatch):
+    monkeypatch.setitem(core.config, 'ClosedBetaAnnounceEnabled', 'true')
+    assert run_loop(monkeypatch, [keep, keep]) == []
+
+
+def test_loop_listener_survives_failed_export(beta, monkeypatch, caplog):
+    monkeypatch.setitem(core.config, 'BugReviewEnabled', True)
+    monkeypatch.setitem(core.config, 'BugReviewGuildID', 1)
+    monkeypatch.setitem(core.config, 'BugReviewInternalForumIDs', [10])
+    monkeypatch.setitem(core.config, 'BugReviewPublicForumIDs', [20])  # no public key: export fails
+    servers = run_loop(monkeypatch, [keep, keep])
+    assert len(servers) == 1
+    assert sum('Bug review unavailable' in r.message for r in caplog.records) == 1
+
+
+def test_loop_reload_closes_reopens_and_rebinds(beta, monkeypatch, tmp_path):
+    def off(c): c['ClosedBetaAnnounceEnabled'] = False
+    def on(c): c['ClosedBetaAnnounceEnabled'] = True
+    def move(c): c['BugReviewDirectory'] = str(tmp_path/'moved')
+    def share(c): c['BugReviewSharedAccess'] = True
+    def review_only(c): c.update(ClosedBetaAnnounceEnabled=False, BugReviewEnabled=True, BugReviewGuildID=1,
+                                 BugReviewInternalForumIDs=[10], BugReviewPublicForumIDs=[20])
+    export = AsyncMock()
+    servers = run_loop(monkeypatch, [off, keep, on, move, share, review_only, keep], export)
+    # open, closed by "off", reopened by "on", rebound by directory, rebound by access;
+    # review alone keeps the last socket open.
+    assert len(servers) == 4
+    assert all(s.close.call_count == 1 for s in servers)
+    export.assert_awaited()
+
+
+@pytest.mark.skipif(os.name=='nt', reason='Production submission socket is POSIX-only')
+def test_unix_socket_announce_roundtrip_with_review_disabled(beta):
+    async def run():
+        bridge._submit_lock=None
+        server=await bridge.start_listener()
+        try:
+            reader,writer=await asyncio.open_unix_connection(str(bridge.root()/'bridge.sock'))
+            writer.write(json.dumps(note(), ensure_ascii=False).encode()+b'\n')
+            await writer.drain()
+            result=json.loads(await reader.readline())
+            writer.close()
+            await writer.wait_closed()
+            return result
+        finally:
+            server.close()
+            await server.wait_closed()
+    assert asyncio.run(run())=={'status':'posted','id':'wi-cb-12345','message_id':'98765'}
+    beta[0].send.assert_awaited_once()
+
+
+@pytest.mark.skipif(os.name=='nt', reason='Production SSH forwarding socket is POSIX-only')
+def test_ssh_helper_forwards_unicode_announcement(beta):
+    from pathlib import Path
+    import sys
+    text='Fixed: 🐉 åäö 日本語'
+    helper=Path(__file__).parents[1]/'tools'/'bug_review_send.py'
+    async def run():
+        bridge._submit_lock=None
+        server=await bridge.start_listener()
+        try:
+            proc=await asyncio.create_subprocess_exec(sys.executable,str(helper),str(bridge.root()/'bridge.sock'),
+                    stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
+            out,err=await proc.communicate(json.dumps(note(text=text),ensure_ascii=False).encode('utf-8'))
+            assert proc.returncode==0,err.decode()
+            return json.loads(out)
+        finally:
+            server.close()
+            await server.wait_closed()
+    assert asyncio.run(run())['status']=='posted'
+    assert beta[0].send.call_args.args==(text,)

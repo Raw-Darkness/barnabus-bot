@@ -2,6 +2,8 @@
 
 Only the running bot talks to Discord. Owner-operated SSH transfers snapshots and
 explicit Markdown submissions; no Unreal files or model calls live on the VPS.
+The same socket carries closed beta notes (op "announce", see closed_beta.py),
+which work with the review export disabled.
 """
 import asyncio
 import hashlib
@@ -19,7 +21,7 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 import discord
 
-from . import core, review_crypto
+from . import closed_beta, core, review_crypto
 from .review_retention import purge_server, WINDOW
 
 MAX_MARKDOWN = 64 * 1024
@@ -312,6 +314,15 @@ async def submit_request(request):
     return result
 
 
+async def handle_request(request):
+    """Route one socket request. Requests without "op" are legacy review submissions."""
+    if isinstance(request, dict) and "op" in request:
+        if request["op"] == "announce":
+            return await closed_beta.announce(request)
+        return {"status": "rejected", "reason": "Unknown operation"}
+    return await submit_request(request)
+
+
 async def receive_submission(reader, writer):
     global _submit_lock
     try:
@@ -325,7 +336,7 @@ async def receive_submission(reader, writer):
                 if len(line) > MAX_REQUEST_BYTES or not line.endswith(b"\n"):
                     raise ValueError("Invalid request frame")
                 request = json.loads(line.decode("utf-8"))
-                result = await asyncio.wait_for(submit_request(request), timeout=45)
+                result = await asyncio.wait_for(handle_request(request), timeout=45)
         writer.write(json.dumps(result).encode() + b"\n")
         await writer.drain()
     except (ValueError, UnicodeError, asyncio.TimeoutError):
@@ -357,21 +368,39 @@ async def start_listener():
     return server
 
 
+def sockets_supported():
+    return os.name != "nt"
+
+
 async def loop():
     await core.bot.wait_until_ready()
-    next_scan, failed_config, server, active_directory = 0, None, None, None
+    next_scan, failed_config, failed_listener, server, active = 0, None, None, None, None
     try:
         while not core.bot.is_closed():
             directory = core.config.get("BugReviewDirectory") or "bug-review"
-            signature = json.dumps({k: v for k, v in core.config.items() if k.startswith("BugReview")}, sort_keys=True)
+            signature = json.dumps({k: v for k, v in core.config.items()
+                                    if k.startswith(("BugReview", "ClosedBeta"))}, sort_keys=True)
+            enabled = core.config.get("BugReviewEnabled", False) is True
+            # The socket serves review submissions and closed beta notes. It does
+            # not depend on forum setup or export succeeding.
+            listening = enabled or closed_beta.enabled()
+            binding = (directory, core.config.get("BugReviewSharedAccess", False) is True)
             try:
                 purge_server(directory)  # also runs when disabled or misconfigured
-                enabled = core.config.get("BugReviewEnabled", False) is True
-                if server and (not enabled or directory != active_directory):
+                if server and (not listening or binding != active):
                     server.close()
                     await server.wait_closed()
                     server = None
                     next_scan = 0
+                if listening and server is None and sockets_supported():
+                    server = await start_listener()
+                    active = binding
+                failed_listener = None
+            except Exception:
+                if failed_listener != signature:
+                    logging.warning("Bug review bridge socket unavailable; check directory and group setup (details omitted)")
+                    failed_listener = signature
+            try:
                 if enabled:
                     settings()
                     if signature != failed_config:
@@ -379,9 +408,6 @@ async def loop():
                     if time.monotonic() >= next_scan:
                         await export_once()
                         next_scan = time.monotonic() + max(300, core.cfg_int("BugReviewScanIntervalSec", 900))
-                    if server is None and os.name != "nt":
-                        server = await start_listener()
-                        active_directory = directory
                 failed_config = None
             except Exception:
                 if failed_config != signature:

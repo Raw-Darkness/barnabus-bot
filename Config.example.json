@@ -111,5 +111,8 @@
     "BugReviewThreadsPerForum": 100,
     "BugReviewMessagesPerThread": 100,
     "BugReviewSharedAccess": false,
-    "BugReviewPublicKeyPath": ""
+    "BugReviewPublicKeyPath": "",
+    "ClosedBetaAnnounceEnabled": false,
+    "ClosedBetaGuildID": 0,
+    "ClosedBetaChannelIDs": []
 }
