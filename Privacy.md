@@ -66,9 +66,15 @@ All local report files, editable drafts and the export private key must reside o
 
 Before collection is enabled, the operator must install independent server and workstation cleanup jobs. These remove expired files even when collection is disabled; the client also cleans up on every run and refuses expired snapshots. Cleanup resumes when a powered-off machine starts. The 30-day policy applies to backups and editor recovery copies as well: report-bearing files must not be copied into unmanaged storage or backups. Original player messages and explicitly published developer findings remain in Discord under Discord's and the server's own retention rules. Deletion requests must cover any managed copies and published findings. No bug-review content is sent to a model service by this feature; any separate investigation tools are operated by the owner under these same privacy requirements.
 
+## 6a. Suggestions
+
+When suggestions are switched on, `/suggest` opens a post in the server's suggestions forum. What is stored: the suggestion's title, text and category; the author's Discord ID, kept on the bot server only so the author can delete it and to apply the limit of three suggestions per day; the Discord IDs of voters, without vote times; and one row per new suggestion for 24 hours to apply that daily limit. Posts carry no author name or mention: the forum does not show who suggested something. The game's developer receives the title, text, category, status and the vote and reply counts, never user IDs or names. Suggestions are sent to no model service: they are not translated, summarised or reposted by the bot.
+
+You can delete your own suggestion at any time with `/suggestion-delete`: its text and votes are removed from the database at once and the forum post is deleted. A moderator's data deletion command also removes your votes, your daily-limit rows and every suggestion you posted. If a suggestion's post is deleted in Discord, the bot removes the suggestion as well. The developer's copy is rebuilt from the bot's data on every update, so a deleted suggestion disappears from it, including any status note still waiting to be sent, with the next update.
+
 ## 7. Your rights
 
-You can ask the server's moderation team to show you what the bot holds about you, or to delete it. Deletion removes your moderation records, notes and XP data; moderators do this with a single command. Contact the server staff by DM to any moderator in the server, or by email at the address listed on the bot's application page.
+You can ask the server's moderation team to show you what the bot holds about you, or to delete it. Deletion removes your moderation records, notes, XP data, suggestion votes and suggestions; moderators do this with a single command. Contact the server staff by DM to any moderator in the server, or by email at the address listed on the bot's application page.
 
 ## 8. Changes
 

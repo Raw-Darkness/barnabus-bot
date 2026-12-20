@@ -6,8 +6,8 @@ from datetime import datetime, timezone, timedelta
 
 import discord
 
-from . import core
-from .db import add_user_record, delete_user_data, get_user_records, summarize_user_record_counts
+from . import core, suggestions
+from .db import add_user_record, get_user_records, summarize_user_record_counts
 from .moderation import flag_history, is_privileged
 
 _OWNER_COMMANDS = {"!reload"}
@@ -101,9 +101,8 @@ async def handle_bot_command(message: discord.Message) -> bool:
 
     if cmd == "!reload":
         try:
-            core.load_config()
-            from .lore import load_lore
-            load_lore()
+            from .app import reload_config_between_steps, schedule_sync_if
+            schedule_sync_if(await reload_config_between_steps())
             await ch.send("✅ Config reloaded.")
         except Exception as e:
             await ch.send(f"❌ Reload failed: {e}")
@@ -257,9 +256,12 @@ async def handle_bot_command(message: discord.Message) -> bool:
         if not target:
             await ch.send("Usage: `!forget <user_id or @mention>` — erases the member's records, notes and XP (data deletion request).")
             return True
-        r, x = delete_user_data(target)
-        logging.info("Data deletion for %s by %s: %d records, %d xp rows", target, message.author, r, x)
-        await ch.send(f"🧹 Erased {r} record(s) and {x} XP row(s) for `{target}`.")
+        # One transaction for records, XP and suggestion data; Discord cleanup runs after the commit.
+        r, x, votes, own = await suggestions.forget_member(target)
+        logging.info("Data deletion for %s by %s: %d records, %d xp rows, %d votes, %d suggestions",
+                     target, message.author, r, x, votes, own)
+        await ch.send(f"🧹 Erased {r} record(s), {x} XP row(s), {votes} suggestion vote(s) and "
+                      f"{own} suggestion(s) for `{target}`.")
         return True
 
     if cmd == "!checkperms":
@@ -278,7 +280,7 @@ async def handle_bot_command(message: discord.Message) -> bool:
             "`!search <term>` — search messages (last 24h)\n"
             "`!note <user> <text>` — add a note to a user's record\n"
             "`!record <user>` — show a user's record (flags, honeypot trips, notes)\n"
-            "`!forget <user>` — erase a member's records, notes and XP (deletion request)\n"
+            "`!forget <user>` — erase a member's records, notes, XP, suggestion votes and suggestions (deletion request)\n"
             "`!checkperms` — verify the bot's permissions in every configured channel\n"
             "`!help` — this message\n"
             "Public: `!rank [user]`, `!top`; slash: `/ask`, `/wiki`, `/lore`; right-click → Apps → Translate"

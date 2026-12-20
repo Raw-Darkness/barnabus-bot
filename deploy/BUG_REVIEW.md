@@ -252,6 +252,84 @@ reconcile the channel against the table `closed_beta_announcements` before
 resending. Discord's nonce check covers only recent retries. Anyone with socket
 access can announce a build, so keep the group to trusted accounts.
 
+## Player suggestions
+
+`/suggest` and the suggestions forum are described in `barnabus/suggestions.py`
+and the Wicked Island design note (ticket 958). The bridge socket opens when
+`SuggestionsEnabled` is literally true, even with the review export and closed beta
+notes off, and carries two ops through `tools/suggestions_send.py` (requests at
+most 4 KiB, responses at most 512 KiB; `bug_review_send.py` is unchanged):
+
+```json
+{"schema":1,"op":"suggestions_export","snapshot_id":null,"page":0}
+{"schema":1,"op":"suggestion_status","id":"wi-ss-<32 hex>","suggestion_id":12,"status":"planned","note":null,"target_id":null}
+```
+
+The workstation side is `Tools/Suggestions/pull.mjs` (daily, read only) and
+`set-status.mjs` (on the owner's word only). With suggestions disabled both ops
+answer `rejected` "Suggestions disabled" and the commands do not exist.
+
+Config (private Barnabus.json; the example keeps it off):
+
+```json
+{
+  "SuggestionsEnabled": false,
+  "SuggestionsGuildID": 0,
+  "SuggestionsForumID": 0,
+  "SuggestionsStaffRoleIDs": [],
+  "SuggestionsTagIDs": {"Gameplay": 0, "Content": 0, "UI": 0, "Quality of life": 0, "Modding": 0,
+                        "Under review": 0, "Planned": 0, "Added": 0, "Not planned": 0, "Merged": 0}
+}
+```
+
+The feature stays closed (log line "Suggestions unavailable: <reason>") until the
+forum is an age-restricted forum in that guild, all ten tags exist and are
+moderated, Barnabus has View Channel, Read Message History, Create Posts, Send
+Messages in Threads, Manage Threads and Embed Links there, @everyone can view, read
+history and reply in posts, and nothing but Barnabus's own integration role and the
+staff roles in SuggestionsStaffRoleIDs (plus ModRoleID) can create posts: no other
+role, also not one with Administrator or Manage Threads, and no member override. A passing check logs
+"Suggestions config validated". Commands appear within about 30 seconds of a
+config change, because the guild command list is cleared and copied again.
+
+Every suggestion and pending operation remembers the guild and forum it was made in.
+All Discord changes run one at a time through a single worker; a config reload
+(file watch or !reload) waits for the step in progress and applies before the next.
+While suggestions are disabled, the config is invalid or it names another forum,
+pending posts, status replies and label edits wait; deletions still run against the
+original forum. Switching back resumes them. Moving to a new forum is a fresh start:
+old posts are not migrated, and the export, votes, similarity check and
+/suggestion-delete cover the current forum only. Every forum ever used stays excluded
+from Translate and Highlights, also after the config is cleared.
+
+Deletions and the orphan sweep take no config snapshot and run before any other
+maintenance; every Discord lookup has its own 15 second bound. Only Barnabus creates
+posts in a suggestions forum, so any Barnabus-owned thread in a forum suggestions have
+used that is not the recorded post of a live suggestion is an orphan and is deleted once
+it is 10 minutes old. Candidates come from the thread-create event, a sweep of the
+active threads and a slow sweep of archived pages each reconciliation pass. A deletion
+is final once the row is gone and the recorded thread (if any) is deleted; a post that
+shows up later is an orphan. When a create call's answer is lost, the oldest copy is
+adopted as the post and the others are orphans; with no copy seen the slot is returned.
+If an older copy becomes known later, it becomes the post (its bot reply count is
+recomputed from its own history) and the newer copy a candidate. A copy of a live
+suggestion is never deleted on reply counts: its history is read fresh first (at most
+500 messages), and if anyone other than Barnabus posted in it, it is locked and archived
+instead, with no new message; a failed or cut-short read defers. Orphans of deleted
+suggestions are deleted whatever their replies. One forum or candidate that keeps
+failing is logged and rotated to the back; it never blocks the others.
+
+Accepted limit: the archived sweep reads pages of 100 (Discord's maximum) by archive
+timestamp. More than 100 archived threads sharing one archive timestamp (millisecond
+precision) are not all listed by it; such an orphan is found only if its thread-create
+event or the active sweep saw it. Posts are created one at a time, so this is not
+expected in practice.
+A vote, status change or merge that was checked under an older config is refused with
+"try again" instead of applied.
+
+No agent or session posts, votes or deletes in the live forum; the first live
+`/suggest` is the owner's own.
+
 ## Operations, deletion and backups
 
 Enable BugReviewEnabled only after keys and cleanup jobs are ready. Inspect a

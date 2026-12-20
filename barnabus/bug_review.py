@@ -3,7 +3,8 @@
 Only the running bot talks to Discord. Owner-operated SSH transfers snapshots and
 explicit Markdown submissions; no Unreal files or model calls live on the VPS.
 The same socket carries closed beta notes (op "announce", see closed_beta.py),
-which work with the review export disabled.
+which work with the review export disabled, and the suggestion ops
+"suggestions_export" and "suggestion_status" (suggestions.py).
 """
 import asyncio
 import hashlib
@@ -21,7 +22,7 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 import discord
 
-from . import closed_beta, core, review_crypto
+from . import closed_beta, core, review_crypto, suggestions
 from .review_retention import purge_server, WINDOW
 
 MAX_MARKDOWN = 64 * 1024
@@ -319,6 +320,8 @@ async def handle_request(request):
     if isinstance(request, dict) and "op" in request:
         if request["op"] == "announce":
             return await closed_beta.announce(request)
+        if request["op"] in ("suggestions_export", "suggestion_status"):
+            return await suggestions.handle_bridge(request)
         return {"status": "rejected", "reason": "Unknown operation"}
     return await submit_request(request)
 
@@ -379,11 +382,11 @@ async def loop():
         while not core.bot.is_closed():
             directory = core.config.get("BugReviewDirectory") or "bug-review"
             signature = json.dumps({k: v for k, v in core.config.items()
-                                    if k.startswith(("BugReview", "ClosedBeta"))}, sort_keys=True)
+                                    if k.startswith(("BugReview", "ClosedBeta", "Suggestions"))}, sort_keys=True)
             enabled = core.config.get("BugReviewEnabled", False) is True
-            # The socket serves review submissions and closed beta notes. It does
+            # The socket serves review submissions, closed beta notes and suggestions. It does
             # not depend on forum setup or export succeeding.
-            listening = enabled or closed_beta.enabled()
+            listening = enabled or closed_beta.enabled() or suggestions.enabled()
             binding = (directory, core.config.get("BugReviewSharedAccess", False) is True)
             try:
                 purge_server(directory)  # also runs when disabled or misconfigured

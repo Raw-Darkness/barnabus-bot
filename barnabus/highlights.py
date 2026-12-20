@@ -5,7 +5,7 @@ import time
 
 import discord
 
-from . import core
+from . import core, suggestions
 from .db import get_db
 
 
@@ -42,8 +42,8 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         if not _matches(payload.emoji, accepted):
             return
         channel = await core.get_channel(payload.channel_id)
-        if channel is None:
-            return
+        if channel is None or suggestions.in_suggestions_forum(channel):
+            return  # suggestion posts and replies are never reposted
         msg = await channel.fetch_message(payload.message_id)
         att = _image_attachment(msg)
         # Bots' posts count only when listed (e.g. the image bot); everyone else's always.

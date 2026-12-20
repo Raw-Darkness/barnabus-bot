@@ -3,7 +3,7 @@ import logging
 
 import discord
 
-from . import core
+from . import core, suggestions
 from .llm import chat_async, llm_enabled, llm_unavailable, utility_model
 
 _LOCALE_LANG = {
@@ -26,6 +26,18 @@ def _language(locale) -> str:
 @core.tree.context_menu(name="Translate")
 async def translate_message(interaction: discord.Interaction, message: discord.Message):
     try:
+        # Checked before any model call: suggestions go to no model service. Both the interaction's
+        # channel and the message's are checked; an uncached channel is resolved, and when its
+        # parent cannot be told the message is not translated.
+        state = await suggestions.suggestion_channel_state(getattr(interaction, "channel", None),
+                                                           getattr(message, "channel", None))
+        if state is True:
+            await interaction.response.send_message("Suggestions are not translated.", ephemeral=True)
+            return
+        if state is None:
+            await interaction.response.send_message(
+                "I can't tell where that message is from, so I won't translate it.", ephemeral=True)
+            return
         text = (message.content or "").strip()
         if not text:
             await interaction.response.send_message("Nothing to translate in that message.", ephemeral=True)

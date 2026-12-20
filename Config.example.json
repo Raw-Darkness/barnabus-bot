@@ -114,5 +114,10 @@
     "BugReviewPublicKeyPath": "",
     "ClosedBetaAnnounceEnabled": false,
     "ClosedBetaGuildID": 0,
-    "ClosedBetaChannelIDs": []
+    "ClosedBetaChannelIDs": [],
+    "SuggestionsEnabled": false,
+    "SuggestionsGuildID": 0,
+    "SuggestionsForumID": 0,
+    "SuggestionsStaffRoleIDs": [],
+    "SuggestionsTagIDs": {}
 }

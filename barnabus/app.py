@@ -9,7 +9,7 @@ import sys
 import aiohttp
 import discord
 
-from . import core, db, lore, faq, stats, summary, bug_review
+from . import core, db, lore, faq, stats, summary, bug_review, suggestions
 from . import wiki, translate, highlights  # noqa: F401  (register commands/events)
 from .commands import handle_bot_command, permission_report
 from .moderation import check_flood, check_spam, honeypot_guard
@@ -31,7 +31,8 @@ async def on_ready():
             logging.info("Permission check:\n%s", permission_report().replace("**", ""))
         except Exception:
             logging.exception("Permission check failed")
-        for coro in (_config_watch(), _sync_commands(), _faq_loop(), stats.loop(), summary.scheduler(), _expire_loop(), _heartbeat(), bug_review.loop()):
+        for coro in (_config_watch(), _sync_commands(), _faq_loop(), stats.loop(), summary.scheduler(), _expire_loop(), _heartbeat(), bug_review.loop(),
+                     suggestions.loop()):
             core.bot.loop.create_task(coro)
 
 
@@ -85,9 +86,13 @@ async def _sync_commands():
     """Register slash commands. Guild-scoped sync is instant; global takes up to an hour."""
     await core.bot.wait_until_ready()
     try:
+        suggestions.sync_registration()  # /suggest and /suggestion-delete only while SuggestionsEnabled
         gid = core.cfg_int("AppCommandGuildID")
         if gid:
             guild = discord.Object(id=gid)
+            # copy_global_to only adds to the guild's map: clear it first so a removed
+            # command also leaves the guild. Barnabus defines no guild-only commands.
+            core.tree.clear_commands(guild=guild)
             core.tree.copy_global_to(guild=guild)
             synced = await core.tree.sync(guild=guild)
         else:
@@ -133,14 +138,31 @@ async def _expire_loop():
         await asyncio.sleep(3600)
 
 
+def reload_config() -> bool:
+    """Reload config and lore. True when the registered commands must change."""
+    before = suggestions.enabled()
+    core.load_config()
+    lore.load_lore()
+    return suggestions.enabled() != before
+
+
+async def reload_config_between_steps() -> bool:
+    """reload_config, applied between two suggestion worker steps (a step never sees the config change)."""
+    return await suggestions.reload_under_lock(reload_config)
+
+
+def schedule_sync_if(changed: bool) -> None:
+    if changed:
+        asyncio.get_running_loop().create_task(_sync_commands())
+
+
 async def _config_watch():
     """Reload the config or lore file when it changes on disk."""
     while True:
         await asyncio.sleep(10)
         try:
             if os.path.getmtime(core.CONFIG_PATH) > core.config_mtime:
-                core.load_config()
-                lore.load_lore()
+                schedule_sync_if(await reload_config_between_steps())
                 logging.info("Config hot-reloaded")
             elif lore.lore_changed():
                 lore.load_lore()
