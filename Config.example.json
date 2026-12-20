@@ -119,5 +119,6 @@
     "SuggestionsGuildID": 0,
     "SuggestionsForumID": 0,
     "SuggestionsStaffRoleIDs": [],
+    "SuggestionsMemberRoleIDs": [],
     "SuggestionsTagIDs": {}
 }

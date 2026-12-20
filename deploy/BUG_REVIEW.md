@@ -277,6 +277,7 @@ Config (private Barnabus.json; the example keeps it off):
   "SuggestionsGuildID": 0,
   "SuggestionsForumID": 0,
   "SuggestionsStaffRoleIDs": [],
+  "SuggestionsMemberRoleIDs": [],
   "SuggestionsTagIDs": {"Gameplay": 0, "Content": 0, "UI": 0, "Quality of life": 0, "Modding": 0,
                         "Under review": 0, "Planned": 0, "Added": 0, "Not planned": 0, "Merged": 0}
 }
@@ -286,6 +287,8 @@ The feature stays closed (log line "Suggestions unavailable: <reason>") until th
 forum is an age-restricted forum in that guild, all ten tags exist and are
 moderated, Barnabus has View Channel, Read Message History, Create Posts, Send
 Messages in Threads, Manage Threads and Embed Links there, @everyone can view, read
+SuggestionsMemberRoleIDs names the roles that make up the members when the forum sits behind an opt-in role
+(the 18+ role); each must be able to view, read history and reply, and none may create posts. Empty means @everyone.
 history and reply in posts, and nothing but Barnabus's own integration role and the
 staff roles in SuggestionsStaffRoleIDs (plus ModRoleID) can create posts: no other
 role, also not one with Administrator or Manage Threads, and no member override. A passing check logs

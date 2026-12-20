@@ -3053,3 +3053,42 @@ def test_schema_upgrade_adds_missing_columns(world):
         assert conn.execute("SELECT cursor, last_attempt_at FROM suggestion_orphan_sweep").fetchall() == [("x", 0)]
         db._db.close()
         db._db = None
+
+
+def _with_get_role(world):
+    world.guild.get_role = lambda rid: next((r for r in world.guild.roles if r.id == rid), None)
+
+
+def test_forum_behind_opt_in_role_needs_member_role_setting(world, monkeypatch):
+    # The forum sits in a category only an opt-in (18+) role can see: @everyone cannot view it.
+    _with_get_role(world)
+    adult = NS(id=77, permissions=perms())
+    world.guild.roles.append(adult)
+    world.default_perms = perms(view_channel=False)
+    world.role_perms[77] = perms()
+    assert _fails_closed(world)  # @everyone checked by default
+    sg.reset_state()
+    monkeypatch.setitem(core.config, "SuggestionsMemberRoleIDs", [77])
+    assert run(sg.ready_forum()) is world.forum
+
+
+def test_member_role_that_cannot_reply_fails_closed(world, monkeypatch):
+    _with_get_role(world)
+    world.guild.roles.append(NS(id=77, permissions=perms()))
+    world.role_perms[77] = perms(send_messages_in_threads=False)
+    monkeypatch.setitem(core.config, "SuggestionsMemberRoleIDs", [77])
+    assert _fails_closed(world)
+
+
+def test_unknown_member_role_fails_closed(world, monkeypatch):
+    _with_get_role(world)
+    monkeypatch.setitem(core.config, "SuggestionsMemberRoleIDs", [12345])
+    assert _fails_closed(world)
+
+
+def test_member_role_that_can_create_posts_fails_closed(world, monkeypatch):
+    _with_get_role(world)
+    world.guild.roles.append(NS(id=77, permissions=perms()))
+    world.role_perms[77] = perms(send_messages=True)
+    monkeypatch.setitem(core.config, "SuggestionsMemberRoleIDs", [77])
+    assert _fails_closed(world)

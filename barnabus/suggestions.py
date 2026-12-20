@@ -369,9 +369,15 @@ def check_forum(forum, guild_id, tag_ids):
     if not all((p.view_channel, p.read_message_history, p.send_messages, p.send_messages_in_threads,
                 p.manage_threads, p.embed_links)):
         raise ValueError("Barnabus lacks a forum permission")
-    d = forum.permissions_for(guild.default_role)
-    if not all((d.view_channel, d.read_message_history, d.send_messages_in_threads)):
-        raise ValueError("members cannot read or reply in the forum")
+    # The roles that make up "the members": @everyone, or the configured member roles when the forum sits behind
+    # an opt-in role (the 18+ role). Each must be able to read and reply.
+    readers = member_roles(guild)
+    if not readers:
+        raise ValueError("a configured member role is not a role of the guild")
+    for role in readers:
+        d = forum.permissions_for(role)
+        if not all((d.view_channel, d.read_message_history, d.send_messages_in_threads)):
+            raise ValueError("members cannot read or reply in the forum")
     staff = staff_roles()
     for role in [guild.default_role] + list(guild.roles):
         # Exempt: Barnabus's own managed integration role and the configured staff roles. Nothing else, not
@@ -392,6 +398,23 @@ def check_forum(forum, guild_id, tag_ids):
 def _own_integration_role(role, me_id):
     tags = getattr(role, "tags", None)
     return getattr(role, "managed", False) is True and getattr(tags, "bot_id", None) == me_id
+
+
+def member_roles(guild):
+    """SuggestionsMemberRoleIDs as roles of the guild, or [@everyone] when the list is empty.
+    Returns [] when a configured ID is not a role of the guild. Raises ValueError on a malformed setting."""
+    raw = core.config.get("SuggestionsMemberRoleIDs", [])
+    if not isinstance(raw, list):
+        raise ValueError("SuggestionsMemberRoleIDs must be a list")
+    if not raw:
+        return [guild.default_role]
+    roles = []
+    for v in raw:
+        role = guild.get_role(_snowflake(v))
+        if role is None:
+            return []
+        roles.append(role)
+    return roles
 
 
 def staff_roles():
