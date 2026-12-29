@@ -2,7 +2,7 @@
 
 Only the running bot talks to Discord. Owner-operated SSH transfers snapshots and
 explicit Markdown submissions; no Unreal files or model calls live on the VPS.
-The same socket carries closed beta notes (op "announce", see closed_beta.py),
+The same socket carries closed and open beta notes (op "announce", see closed_beta.py),
 which work with the review export disabled, and the suggestion ops
 "suggestions_export" and "suggestion_status" (suggestions.py).
 """
@@ -382,11 +382,11 @@ async def loop():
         while not core.bot.is_closed():
             directory = core.config.get("BugReviewDirectory") or "bug-review"
             signature = json.dumps({k: v for k, v in core.config.items()
-                                    if k.startswith(("BugReview", "ClosedBeta", "Suggestions"))}, sort_keys=True)
+                                    if k.startswith(("BugReview", "ClosedBeta", "OpenBeta", "Suggestions"))}, sort_keys=True)
             enabled = core.config.get("BugReviewEnabled", False) is True
-            # The socket serves review submissions, closed beta notes and suggestions. It does
+            # The socket serves review submissions, beta notes and suggestions. It does
             # not depend on forum setup or export succeeding.
-            listening = enabled or closed_beta.enabled() or suggestions.enabled()
+            listening = enabled or any(map(closed_beta.enabled, closed_beta.ROUTES)) or suggestions.enabled()
             binding = (directory, core.config.get("BugReviewSharedAccess", False) is True)
             try:
                 purge_server(directory)  # also runs when disabled or misconfigured

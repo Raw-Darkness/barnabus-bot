@@ -826,3 +826,111 @@ def test_announce_discord_refusal_releases_claim(beta, status, expected):
         assert asyncio.run(bridge.handle_request(note()))['status'] == 'posted'
     else:
         assert db.get_announcement('wi-cb-12345')['status'] == 'uncertain'
+
+
+# ---- Open beta announcements: same op, own switch, own channel, own ID prefix ----
+
+@pytest.fixture
+def both(beta, monkeypatch):
+    """Closed beta on channel 300 and open beta on channel 400, both enabled."""
+    closed, bot, tmp_path = beta
+    opened = TextChannel(400, closed.guild)
+    opened.send = AsyncMock(return_value=NS(id=43210))
+    async def fetch(cid):
+        return {300: closed, 400: opened}[cid]
+    bot.fetch_channel.side_effect = fetch
+    monkeypatch.setattr(closed_beta, 'OPEN_BETA_CHANNEL_ID', 400)
+    for k, v in dict(OpenBetaAnnounceEnabled=True, OpenBetaGuildID=1, OpenBetaChannelIDs=['400']).items():
+        monkeypatch.setitem(core.config, k, v)
+    return closed, opened, bot
+
+
+def open_note(build='12345', **change):
+    return note(build, **{'branch': 'openbeta', 'id': 'wi-ob-' + build, **change})
+
+
+def test_open_beta_posts_once_in_its_own_channel(both):
+    closed, opened, bot = both
+    expected = {'status': 'posted', 'id': 'wi-ob-12345', 'message_id': '43210'}
+    assert asyncio.run(bridge.handle_request(open_note())) == expected
+    restart_db()
+    assert asyncio.run(bridge.handle_request(open_note())) == expected
+    assert asyncio.run(bridge.handle_request(open_note(text='Other text')))['status'] == 'rejected'
+    opened.send.assert_awaited_once()
+    assert opened.send.call_args.kwargs['nonce'] == 'wi-ob-12345'
+    assert not opened.send.call_args.kwargs['allowed_mentions'].everyone
+    closed.send.assert_not_awaited()
+    bot.fetch_channel.assert_awaited_once_with(400)
+
+
+def test_both_branches_keep_separate_records_and_channels(both):
+    closed, opened, _ = both
+    assert asyncio.run(bridge.handle_request(note()))['id'] == 'wi-cb-12345'
+    assert asyncio.run(bridge.handle_request(open_note()))['id'] == 'wi-ob-12345'
+    closed.send.assert_awaited_once()
+    opened.send.assert_awaited_once()
+    assert db.get_announcement('wi-cb-12345')['message_id'] == '98765'
+    assert db.get_announcement('wi-ob-12345')['message_id'] == '43210'
+
+
+@pytest.mark.parametrize('change', [
+    dict(id='wi-cb-12345'), dict(branch='closedbeta'), dict(branch='OpenBeta'), dict(branch='default'), dict(branch=['openbeta']),
+    dict(branch=None), dict(channel_id='300'), dict(id='wi-ob-12346'), dict(text='Ping @everyone'), dict(text='<@&1>'),
+    dict(text='a'*2001), dict(text='  ')])
+def test_open_beta_invalid_requests_reach_no_channel(both, change):
+    closed, opened, bot = both
+    assert asyncio.run(bridge.handle_request(open_note(**change)))['status'] == 'rejected'
+    bot.fetch_channel.assert_not_awaited()
+    assert db.get_announcement('wi-ob-12345') is None and db.get_announcement('wi-cb-12345') is None
+
+
+@pytest.mark.parametrize('key,value', [
+    ('OpenBetaAnnounceEnabled', False), ('OpenBetaAnnounceEnabled', 'true'), ('OpenBetaAnnounceEnabled', 1),
+    ('OpenBetaGuildID', 0), ('OpenBetaGuildID', None), ('OpenBetaChannelIDs', []), ('OpenBetaChannelIDs', None),
+    ('OpenBetaChannelIDs', ['300']), ('OpenBetaChannelIDs', ['400', '300']), ('OpenBetaChannelIDs', '400')])
+def test_open_beta_settings_fail_closed_and_leave_closed_beta_working(both, monkeypatch, key, value):
+    closed, opened, _ = both
+    monkeypatch.setitem(core.config, key, value)
+    assert asyncio.run(bridge.handle_request(open_note()))['status'] == 'rejected'
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'posted'
+    opened.send.assert_not_awaited()
+    closed.send.assert_awaited_once()
+
+
+def test_swapped_channels_are_refused_on_both_branches(both, monkeypatch):
+    closed, opened, bot = both
+    monkeypatch.setitem(core.config, 'ClosedBetaChannelIDs', ['400'])
+    monkeypatch.setitem(core.config, 'OpenBetaChannelIDs', ['300'])
+    for request in (note(), open_note()):
+        assert asyncio.run(bridge.handle_request(request))['status'] == 'rejected'
+    bot.fetch_channel.assert_not_awaited()
+
+
+def test_open_beta_alone_does_not_open_closed_beta(both, monkeypatch):
+    monkeypatch.setitem(core.config, 'ClosedBetaAnnounceEnabled', False)
+    assert asyncio.run(bridge.handle_request(note()))['status'] == 'rejected'
+    assert asyncio.run(bridge.handle_request(open_note()))['status'] == 'posted'
+    both[0].send.assert_not_awaited()
+
+
+def test_open_beta_switched_off_during_lookup_is_not_posted(both):
+    closed, opened, bot = both
+    async def fetch(cid):
+        core.config['OpenBetaAnnounceEnabled'] = False
+        return opened
+    bot.fetch_channel.side_effect = fetch
+    assert asyncio.run(bridge.handle_request(open_note()))['status'] == 'rejected'
+    opened.send.assert_not_awaited()
+
+
+def test_loop_listens_for_open_beta_alone(beta, monkeypatch):
+    monkeypatch.setitem(core.config, 'ClosedBetaAnnounceEnabled', False)
+    monkeypatch.setitem(core.config, 'OpenBetaAnnounceEnabled', True)
+    assert len(run_loop(monkeypatch, [keep, keep])) == 1
+
+
+def test_open_beta_channel_is_the_owners_and_off_by_default():
+    from pathlib import Path
+    assert closed_beta.OPEN_BETA_CHANNEL_ID == 1490433188680700105 != closed_beta.AUTHORIZED_CHANNEL_ID
+    example = json.loads((Path(__file__).parents[1]/'Config.example.json').read_text(encoding='utf-8'))
+    assert (example['OpenBetaAnnounceEnabled'], example['OpenBetaGuildID'], example['OpenBetaChannelIDs']) == (False, 0, [])

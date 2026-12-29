@@ -78,7 +78,7 @@ def get_db() -> sqlite3.Connection:
                 last_award REAL NOT NULL DEFAULT 0
             )"""
         )
-        # Closed beta notes: request ID, digest and outcome only, never the text.
+        # Closed beta (wi-cb-) and open beta (wi-ob-) notes: request ID, digest and outcome only, never the text.
         _db.execute(
             """CREATE TABLE IF NOT EXISTS closed_beta_announcements (
                 request_id TEXT PRIMARY KEY,
@@ -273,7 +273,7 @@ def expire_excerpts() -> int:
 
 
 def get_announcement(request_id: str) -> dict | None:
-    """Saved claim for a closed beta note. Storage errors propagate: callers fail closed."""
+    """Saved claim for a beta note. Storage errors propagate: callers fail closed."""
     row = get_db().execute(
         "SELECT digest, status, message_id FROM closed_beta_announcements WHERE request_id = ?",
         (request_id,),

@@ -1,13 +1,14 @@
-"""Closed beta change notes: one plain text post per Steam BuildID in one channel.
+"""Closed beta and open beta change notes: one plain text post per Steam BuildID, one fixed channel per branch.
 
 Requests arrive over the bug review bridge socket from the owner's release
 workstation. The channel comes only from the server config; the request names
-nothing but the build and the text. The note itself is never logged or stored,
+nothing but the branch, the build and the text. The note itself is never logged or stored,
 only its digest, so a replay can be recognised and changed text refused.
 """
 import hashlib
 import logging
 import re
+from typing import NamedTuple
 
 import discord
 
@@ -20,11 +21,32 @@ MESSAGE_LIMIT = 2000  # Discord counts message length in UTF-16 code units
 # The one channel the owner authorised (Who_Decides, 2026-12-17). Config must name
 # exactly this ID; any other channel is refused even if configured.
 AUTHORIZED_CHANNEL_ID = 1239859616561500221
+# The open beta channel the owner authorised (Who_Decides, 2026-12-29), under the same rule.
+OPEN_BETA_CHANNEL_ID = 1490433188680700105
 MENTION = re.compile(r"@(?:everyone|here)|<@&[0-9]+>", re.IGNORECASE)
 
 
-def enabled():
-    return core.config.get("ClosedBetaAnnounceEnabled", False) is True
+class Route(NamedTuple):
+    """One Steam branch: its log and message name, request ID prefix and config keys."""
+    name: str
+    prefix: str
+    enabled_key: str
+    guild_key: str
+    channels_key: str
+
+
+ROUTES = {
+    "closedbeta": Route("Closed beta", "wi-cb-", "ClosedBetaAnnounceEnabled", "ClosedBetaGuildID", "ClosedBetaChannelIDs"),
+    "openbeta": Route("Open beta", "wi-ob-", "OpenBetaAnnounceEnabled", "OpenBetaGuildID", "OpenBetaChannelIDs"),
+}
+
+
+def _authorized(branch):
+    return OPEN_BETA_CHANNEL_ID if branch == "openbeta" else AUTHORIZED_CHANNEL_ID
+
+
+def enabled(branch="closedbeta"):
+    return core.config.get(ROUTES[branch].enabled_key, False) is True
 
 
 def _snowflake(value):
@@ -35,24 +57,31 @@ def _snowflake(value):
     return int(value)
 
 
-def settings():
-    """Server-side destination. Fails closed unless enabled with one channel."""
-    if not enabled():
-        raise ValueError("Closed beta announcements are disabled")
-    channels = core.config.get("ClosedBetaChannelIDs")
+def settings(branch="closedbeta"):
+    """Server-side destination of one branch. Fails closed unless enabled with one channel."""
+    route = ROUTES[branch]
+    if not enabled(branch):
+        raise ValueError(f"{route.name} announcements are disabled")
+    channels = core.config.get(route.channels_key)
     if not isinstance(channels, list) or len(channels) != 1:
-        raise ValueError("Configure exactly one closed beta channel")
+        raise ValueError(f"Configure exactly one {route.name.lower()} channel")
     channel_id = _snowflake(channels[0])
-    if channel_id != AUTHORIZED_CHANNEL_ID:
-        raise ValueError("Only the authorised closed beta channel is allowed")
-    return _snowflake(core.config.get("ClosedBetaGuildID")), channel_id
+    if channel_id != _authorized(branch):
+        raise ValueError(f"Only the authorised {route.name.lower()} channel is allowed")
+    return _snowflake(core.config.get(route.guild_key)), channel_id
 
 
-def _release(rid):
+def _branch(request):
+    """The announced branch. Anything unknown gets the closed beta route, whose checks refuse it."""
+    branch = request.get("branch") if isinstance(request, dict) else None
+    return branch if isinstance(branch, str) and branch in ROUTES else "closedbeta"
+
+
+def _release(rid, name):
     try:
         db.release_announcement(rid)
     except Exception:
-        logging.warning("Closed beta announcement %s: claim could not be released", rid)
+        logging.warning("%s announcement %s: claim could not be released", name, rid)
 
 
 def utf16_units(text):
@@ -64,12 +93,12 @@ def validate(request):
         raise ValueError("Unexpected or missing fields")
     if type(request["schema"]) is not int or request["schema"] != 1:
         raise ValueError("Unsupported request schema")
-    if request["op"] != "announce" or request["branch"] != "closedbeta":
-        raise ValueError("Only closed beta announcements are accepted")
+    if request["op"] != "announce" or request["branch"] != _branch(request):
+        raise ValueError("Only closed beta and open beta announcements are accepted")
     build_id = request["build_id"]
     if not isinstance(build_id, str) or not BUILD_ID.fullmatch(build_id):
         raise ValueError("Invalid BuildID")
-    if request["id"] != "wi-cb-" + build_id:
+    if request["id"] != ROUTES[_branch(request)].prefix + build_id:
         raise ValueError("Request ID does not match the BuildID")
     text = request["text"]
     if not isinstance(text, str) or not text.strip():
@@ -101,8 +130,10 @@ async def resolve_channel(channel_id, guild_id):
 
 async def announce(request):
     """Post one note. Returns a content-free receipt; never raises."""
+    branch = _branch(request)
+    name = ROUTES[branch].name
     try:
-        guild_id, channel_id = settings()
+        guild_id, channel_id = settings(branch)
         rid, text = validate(request)
     except (ValueError, TypeError) as e:
         return {"status": "rejected", "reason": str(e)}
@@ -110,7 +141,7 @@ async def announce(request):
     try:
         row = db.get_announcement(rid)
     except Exception:
-        logging.warning("Closed beta announcement %s: storage unavailable", rid)
+        logging.warning("%s announcement %s: storage unavailable", name, rid)
         return {"status": "rejected", "id": rid, "reason": "Storage unavailable; nothing was posted"}
     if row:
         if row["digest"] != digest:
@@ -121,12 +152,12 @@ async def announce(request):
     except ValueError as e:
         return {"status": "rejected", "id": rid, "reason": str(e)}
     except Exception:
-        logging.warning("Closed beta announcement %s: channel lookup failed", rid)
+        logging.warning("%s announcement %s: channel lookup failed", name, rid)
         return {"status": "rejected", "id": rid, "reason": "Channel lookup failed; nothing was posted"}
     # Recheck the live config after the network wait: a disable or a channel
     # change made meanwhile must win.
     try:
-        if settings() != (guild_id, channel_id):
+        if settings(branch) != (guild_id, channel_id):
             raise ValueError("Announcement settings changed; resubmit")
     except ValueError as e:
         return {"status": "rejected", "id": rid, "reason": str(e)}
@@ -134,7 +165,7 @@ async def announce(request):
         claimed = db.claim_announcement(rid, digest)
         row = None if claimed else db.get_announcement(rid)
     except Exception:
-        logging.warning("Closed beta announcement %s: storage unavailable", rid)
+        logging.warning("%s announcement %s: storage unavailable", name, rid)
         return {"status": "rejected", "id": rid, "reason": "Storage unavailable; nothing was posted"}
     if not claimed:
         # Another process claimed it during the channel lookup.
@@ -147,23 +178,23 @@ async def announce(request):
     except (discord.Forbidden, discord.NotFound) as e:
         # Discord refused the request outright: nothing was posted. Drop the
         # claim so an identical retry works once permissions are fixed.
-        _release(rid)
-        logging.warning("Closed beta announcement %s refused by Discord (%s)", rid, e.status)
+        _release(rid, name)
+        logging.warning("%s announcement %s refused by Discord (%s)", name, rid, e.status)
         return {"status": "rejected", "id": rid, "reason": "Discord refused the post (missing access or channel); nothing was posted"}
     except discord.HTTPException as e:
         if 400 <= (e.status or 0) < 500 and e.status != 429:
-            _release(rid)
-            logging.warning("Closed beta announcement %s refused by Discord (%s)", rid, e.status)
+            _release(rid, name)
+            logging.warning("%s announcement %s refused by Discord (%s)", name, rid, e.status)
             return {"status": "rejected", "id": rid, "reason": "Discord refused the post; nothing was posted"}
-        logging.warning("Closed beta announcement %s has uncertain status", rid)
+        logging.warning("%s announcement %s has uncertain status", name, rid)
         return {"status": "uncertain", "id": rid, "reason": "Discord failure; inspect the channel before resubmitting"}
     except Exception:
-        logging.warning("Closed beta announcement %s has uncertain status", rid)
+        logging.warning("%s announcement %s has uncertain status", name, rid)
         return {"status": "uncertain", "id": rid, "reason": "Discord failure; inspect the channel before resubmitting"}
     try:
         db.finish_announcement(rid, str(message.id))
     except Exception:
-        logging.warning("Closed beta announcement %s posted but not recorded", rid)
+        logging.warning("%s announcement %s posted but not recorded", name, rid)
         return {"status": "uncertain", "id": rid, "reason": "Posted but not recorded; inspect the channel"}
-    logging.info("Closed beta announcement %s posted as message %s", rid, message.id)
+    logging.info("%s announcement %s posted as message %s", name, rid, message.id)
     return {"status": "posted", "id": rid, "message_id": str(message.id)}

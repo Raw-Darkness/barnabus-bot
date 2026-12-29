@@ -252,6 +252,36 @@ reconcile the channel against the table `closed_beta_announcements` before
 resending. Discord's nonce check covers only recent retries. Anyone with socket
 access can announce a build, so keep the group to trusted accounts.
 
+## Open beta announcements
+
+The same op posts the open beta note, with `"branch":"openbeta"` and `"id":"wi-ob-<BuildID>"`.
+All rules above hold (one post per BuildID, saved receipts, text limits, refusals), but
+the branch has its own switch and its own fixed channel: 1490433188680700105
+(#beta-general-chat), hard-coded beside the closed beta one. Neither switch opens the
+other branch, and a config that names the other branch's channel is refused.
+
+To turn it on, after this revision is deployed:
+
+1. In Discord, give Barnabus View Channel and Send Messages in #beta-general-chat.
+2. As an administrator, back up `/opt/barnabus/app/Barnabus.json` and add three settings, leaving the rest alone:
+
+```json
+{
+  "OpenBetaAnnounceEnabled": true,
+  "OpenBetaGuildID": 0,
+  "OpenBetaChannelIDs": ["1490433188680700105"]
+}
+```
+
+   Replace the 0 with the same guild ID as ClosedBetaGuildID.
+3. The config hot-reloads (within about 30 seconds), and the socket is already open while
+   closed beta notes are on. If ClosedBetaAnnounceEnabled is false, check `bridge.sock` as described above.
+
+To undo: set OpenBetaAnnounceEnabled to false, or remove the three settings. Closed beta
+notes are not affected. Saved receipts (`wi-ob-` rows in `closed_beta_announcements`) stay,
+so turning it on again cannot repeat a post. To undo the code, revert its commit on master;
+the older revision ignores the three settings and refuses branch openbeta.
+
 ## Player suggestions
 
 `/suggest` and the suggestions forum are described in `barnabus/suggestions.py`
